@@ -390,3 +390,141 @@ echo disk | sudo tee /sys/power/state
 ## 6. 小结
 
 这套方案的本质是：**用 QEMU 完成安装和镜像制作，用 initrd + vduse 把 qcow2 变成真机可启动的根文件系统**。它兼顾了真机硬件体验和虚拟机的可快照性，但引入了一个不那么直观的约束——任何在冻结用户态期间仍需要块 I/O 的东西，都不能依赖用户态后端。swap 只是这个约束最典型的受害者。把这个边界划清楚，剩下的就是常规的内核命令行和 resume 配置问题。
+
+---
+
+## 附录 A：自制 initrd 增量包
+
+仓库里提供的 `initrd.img-6.18.56-amd64-desktop-rolling-delta` 就是按下面的步骤做出来的。换内核版本、或想自己重建时照此操作即可。这里的路径和版本号按本文示例写，实际替换成你自己的。
+
+### A.1 思路
+
+增量包本质是一个**独立的 cpio 归档**，里面只放"原始 initrd 里没有、但启动 vduse 后端必须要有"的文件。GRUB 的 `initrd` 行可以写多个文件，固件/GRUB 会把它们顺序拼成一块连续缓冲区，内核的 initramfs 解包器依次解开各个 cpio 流，后一个的内容覆盖或补充前一个。于是：
+
+- qcow2 里的原始 initrd 保持原样，可以直接分发；
+- 所有新增组件集中在增量包里，单独替换、不用回虚拟机里跑 `update-initramfs`；
+- 首次进去后按第 2 节收尾步骤把组件固化进系统自己的 initrd，就能彻底去掉增量包。
+
+### A.2 素材源：先做一份"完整 initrd"
+
+增量包里的文件不是凭空造的，而是从一份**已经包含全部组件**的完整 initrd 里挑出来的。制作方法是：在 QEMU 虚拟机里按第 2 节收尾步骤把脚本、hook、工具装好，确认 `/etc/initramfs-tools/modules` 里是下面两行：
+
+```
+vduse
+virtio_vdpa
+```
+
+然后重新生成 initrd 并留一份副本：
+
+```bash
+sudo update-initramfs -c -k 6.18.56-amd64-desktop-rolling
+cp /boot/initrd.img-6.18.56-amd64-desktop-rolling \
+   ~/initrd_delta/initrd.img-6.18.56-amd64-desktop-rolling.new
+```
+
+这份 `.new` 就是后面提取组件的素材源。
+
+### A.3 解包 `.new`，取出组件
+
+`.new` 不是单个 cpio，而是"微码 cpio + 零填充 + LZ4 压缩的主 cpio"拼接而成，直接用 `cpio -t` 只能看到最前面的微码段。用 `unmkinitramfs` 一次解开：
+
+```bash
+mkdir -p /tmp/new_extract
+unmkinitramfs ~/initrd_delta/initrd.img-6.18.56-amd64-desktop-rolling.new /tmp/new_extract
+```
+
+解包后 `early/` 是微码，`main/` 是完整的 initrd rootfs。后面都从 `main/` 里取文件。
+
+> 如果 `unmkinitramfs` 因文件时间戳/属主权限报错（在受限环境里会遇到），可以跳过它，直接从 `.new` 里定位 LZ4 段（magic `02 21 4c 18`）单独解压，效果一样。
+
+### A.4 搭 staging 目录
+
+建一个暂存目录，按下面的清单从 `main/` 拷贝，**保持相对路径不变**：
+
+```bash
+V=6.18.56-amd64-desktop-rolling
+SRC=/tmp/new_extract/main
+STAGE=~/initrd_delta/stage2
+mkdir -p "$STAGE"
+cd "$SRC"
+cp -a --parents \
+  conf/modules \
+  scripts/qemu-vda \
+  usr/bin/qemu-storage-daemon \
+  usr/sbin/vdpa \
+  usr/sbin/mount.ntfs3g \
+  usr/sbin/exitrd_shutdown.sh \
+  usr/lib/x86_64-linux-gnu/libmnl.so.0 \
+  usr/lib/x86_64-linux-gnu/libmnl.so.0.2.0 \
+  usr/lib/x86_64-linux-gnu/libnuma.so.1 \
+  usr/lib/x86_64-linux-gnu/libnuma.so.1.0.0 \
+  usr/lib/x86_64-linux-gnu/liburing.so.2 \
+  usr/lib/x86_64-linux-gnu/liburing.so.2.8 \
+  usr/lib/modules/$V/kernel/drivers/vdpa/vdpa.ko \
+  usr/lib/modules/$V/kernel/drivers/vdpa/vdpa_user/vduse.ko \
+  usr/lib/modules/$V/kernel/drivers/virtio/virtio_vdpa.ko \
+  usr/lib/modules/$V/modules.* \
+  "$STAGE"
+```
+
+内容分三类：
+
+| 类别 | 条目 | 作用 |
+| ---- | ---- | ---- |
+| 启动脚本与工具 | `conf/modules`、`scripts/qemu-vda`、`usr/bin/qemu-storage-daemon`、`usr/sbin/vdpa`、`usr/sbin/mount.ntfs3g`、`usr/sbin/exitrd_shutdown.sh` | initrd 阶段拉起 vduse 后端、挂载分区、关机清理 |
+| 动态库 | `libmnl` / `libnuma` / `liburing` 的 `.so` 及符号链接 | `qemu-storage-daemon` 的依赖 |
+| 内核模块与索引 | 三个 `.ko` 加全部 13 个 `modules.*` | vduse 后端与 virtio 设备驱动，以及 modprobe 依赖表 |
+
+`conf/modules` 明确写成两行，不要加 `vdpa`、`vhost_iotlb` 之类的显式加载——依赖由完整的 `modules.dep*` 自动解析：
+
+```bash
+printf 'vduse\nvirtio_vdpa\n' > "$STAGE/conf/modules"
+```
+
+### A.5 关键坑：目录条目必须打进去
+
+**内核的 initramfs 解包器不会替文件自动创建父目录。** 基础 initrd 里本来就有 `kernel/drivers/virtio/`，所以 `virtio_vdpa.ko` 能正常解出；但它没有 `kernel/drivers/vdpa/`，如果增量包的 cpio 里只有 `.ko` 文件条目，这两个文件会被静默丢弃，启动时就是那句：
+
+```
+virtio_vdpa: Unknown symbol vdpa_unregister_driver (err -2)
+```
+
+排查时进 initrd shell 会发现 `kernel/drivers/vdpa/` 目录根本不存在，很容易误判成模块加载顺序或 `conf/modules` 的问题。
+
+所以打包时用 `find . -mindepth 1`（把目录一起列出来），而不是 `find . -type f`，这就是下面命令的写法。同理，13 个 `modules.*` 索引文件也要从 `.new` 里原样带上，否则 modprobe 读到的还是基础 initrd 里那份不认识新模块的旧依赖表。
+
+### A.6 打包、压缩、加零头
+
+```bash
+cd "$STAGE"
+find . -mindepth 1 -print0 | \
+  cpio --null -o --format=newc --quiet > \
+  ~/initrd_delta/initrd.img-$V-delta.cpio
+
+cd ~/initrd_delta
+{
+  printf '\0\0\0\0'
+  lz4 -l -q -c initrd.img-$V-delta.cpio
+} > initrd.img-$V-delta
+```
+
+三个细节：
+
+- **`--format=newc`**：生成 `070701` 头的新 cpio 格式，内核 initramfs 解包器认识它；
+- **`lz4 -l`**：LZ4 legacy 格式（magic `02 21 4c 18`），内核内置解压器直接支持，不需要用户态工具；
+- **前 4 字节零**：GRUB 加载多个 `initrd` 文件时会在文件间按 4 字节对齐填充，开头这四个零保证 LZ4 流从对齐边界开始，内核解包器跳过零后能正确识别下一个压缩流。少了它，多段 initrd 的拼接可能解不开。
+
+### A.7 校验
+
+```bash
+# 应输出 42：28 个文件/符号链接 + 14 个目录
+tail -c +5 initrd.img-$V-delta | lz4 -dc - | cpio -t | wc -l
+
+# 确认 vdpa 的目录条目和 .ko 都在
+tail -c +5 initrd.img-$V-delta | lz4 -dc - | cpio -tv | grep 'drivers/vdpa'
+
+# 确认 conf/modules 是两行
+tail -c +5 initrd.img-$V-delta | lz4 -dc - | cpio -i --to-stdout conf/modules
+```
+
+把做好的文件放到 `/deepin_img/`，GRUB 里作为第二个 `initrd` 引用即可。增量包与内核版本是绑定的：换内核要用新版本那份 `.new` 重新走一遍上面的流程。
