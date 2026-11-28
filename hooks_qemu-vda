@@ -1,0 +1,18 @@
+#!/bin/sh
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case $1 in
+prereqs)
+    prereqs
+    exit 0
+    ;;
+esac
+
+. /usr/share/initramfs-tools/hook-functions
+
+# copy_exec会自动复制依赖，不需要手动复制所有依赖库
+copy_exec /usr/bin/qemu-storage-daemon /usr/bin/
+copy_exec /usr/sbin/vdpa /usr/sbin/
+copy_exec /usr/bin/bash /usr/bin/
+copy_exec /var/lib/deepin-vduse/mount.ntfs3g /usr/sbin/mount.ntfs3g
+copy_exec /var/lib/deepin-vduse/exitrd_shutdown.sh /usr/sbin/exitrd_shutdown.sh

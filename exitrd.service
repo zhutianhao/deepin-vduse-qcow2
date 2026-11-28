@@ -1,0 +1,15 @@
+# 放在/etc/systemd/system/exitrd.service
+# sudo systemctl enable exitrd.service
+[Unit]
+Description=Protect /var from unmount during shutdown and init exitrd
+DefaultDependencies=no
+After=basic.target local-fs.target var.mount
+Requires=basic.target local-fs.target var.mount
+[Service]
+Type=oneshot
+RemainAfterExit=true
+ExecStart=/bin/mount -o remount,x-initrd.mount /var
+ExecStop=/bin/bash /run/initramfs/exitrd_shutdown.sh
+TimeoutSec=300
+[Install]
+WantedBy=multi-user.target

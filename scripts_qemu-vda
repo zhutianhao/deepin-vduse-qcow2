@@ -1,0 +1,124 @@
+#!/bin/sh
+
+# 引入 OSTree 脚本
+. /scripts/ostree
+
+# 自定义挂载函数
+mountroot() {
+    local rootmnt="/root"
+    local dataroot="/run/initramfs/dataroot"
+    local BLK_DEV="/dev/vda"
+    local realroot=""
+    local imgfile=""
+
+    # 解析内核参数
+    for arg in $(cat /proc/cmdline); do
+        case "$arg" in
+        realroot=*)
+            realroot="${arg#realroot=}"
+            ;;
+        imgfile=*)
+            imgfile="${arg#imgfile=}"
+            ;;
+        esac
+    done
+
+    # 设置默认值（如果内核参数未提供）
+    imgfile="${imgfile:-/deepin.qcow2}"   # 可通过内核参数 imgfile= 覆盖
+    # 注意：realroot 没有默认值，必须由内核参数提供，否则后续会失败
+
+    # 1. 挂载存放镜像的 NTFS 分区（由 root= 参数指定）
+    # local_mount_root 会将 root= 指定的分区挂载到 /root
+    local_mount_root
+
+    # 检查镜像文件是否存在
+    if [ ! -f "${rootmnt}${imgfile}" ]; then
+        echo "ERROR: qcow2 image not found: ${rootmnt}${imgfile}"
+        panic "Missing qcow2 image file"
+    fi
+
+    # 2. 使用 qemu-nbd 连接镜像
+    echo "Connecting qcow2 image via vduse ..."
+    # 命名为 @qemu-nbd 防止systemd在switch_root或systemd-shutdown时杀掉进程，
+    exec -a @qemu-storage-daemon /usr/bin/qemu-storage-daemon --blockdev driver=file,node-name=file0,filename=${rootmnt}${imgfile},discard=unmap --blockdev driver=qcow2,node-name=qcow0,file=file0,discard=unmap --export type=vduse-blk,id=vduse0,node-name=qcow0,name=vduse-disk0,writable=on --pidfile /run/initramfs/qemu-storage-daemon.pid &
+    local retries=10
+    while [ $retries -gt 0 ] && [ ! -c "/dev/vduse/vduse-disk0" ]; do
+        sleep 1
+        retries=$((retries - 1))
+    done
+    if [ ! -c "/dev/vduse/vduse-disk0" ]; then
+        panic "vduse /dev/vduse/vduse-disk0 not ready"
+    fi
+
+    /usr/sbin/vdpa dev add name vduse-disk0 mgmtdev vduse
+
+    # 等待 NBD 设备就绪
+    udevadm settle
+    retries=10
+    while [ $retries -gt 0 ] && [ ! -b "${BLK_DEV}" ]; do
+        sleep 1
+        udevadm settle
+        retries=$((retries - 1))
+    done
+    if [ ! -b "${BLK_DEV}" ]; then
+        panic "virt device ${BLK_DEV} not ready"
+    fi
+
+    # 3. 将当前挂载点（NTFS 分区）移到 dataroot
+    mkdir -p ${dataroot}
+    mount --move ${rootmnt} ${dataroot}
+    if [ $? -ne 0 ]; then
+        panic "Failed to move mountpoint from /root to dataroot"
+    fi
+
+    # 4. 挂载 realroot 指定的分区到 /root
+    if [ -z "${realroot}" ]; then
+        panic "realroot kernel parameter not set"
+    fi
+    
+    # 解析 realroot（支持 UUID= 格式）
+    local realdev="${realroot}"
+    case "${realroot}" in
+        UUID=*)
+            local uuid="${realroot#UUID=}"
+            realdev="/dev/disk/by-uuid/${uuid}"
+            ;;
+        LABEL=*)
+            local label="${realroot#LABEL=}"
+            realdev="/dev/disk/by-label/${label}"
+            ;;
+        # 其他格式保持原样
+    esac
+    
+    # 等待设备出现
+    local retries=10
+    while [ $retries -gt 0 ] && [ ! -b "${realdev}" ]; do
+        echo "Waiting for device ${realdev}..."
+        sleep 1
+        retries=$((retries - 1))
+    done
+    
+    if [ ! -b "${realdev}" ]; then
+        panic "Device ${realdev} not found"
+    fi
+    
+    echo "Mounting real root device: ${realdev} on ${rootmnt} (ext4, ro)"
+    if ! mount -t ext4 -o ro "${realdev}" "${rootmnt}"; then
+        # 如果 ext4 失败，尝试自动检测（可能被误判）
+        echo "ext4 mount failed, attempting auto..."
+        if ! mount -t auto -o ro "${realdev}" "${rootmnt}"; then
+            panic "Failed to mount realroot: ${realdev}"
+        fi
+    fi
+
+    # 把/usr/sbin/exitrd_shutdown.sh放到/run/initramfs/下，在关机时卸载目录
+    cp /usr/sbin/exitrd_shutdown.sh /run/initramfs/
+
+    # 5. 调用 OSTree 的挂载函数完成 Overlay 组装
+    # 该函数假设根目录已挂在 /root，并会处理后续切换
+    # 覆盖 local_mount_root 为空函数，防止 ostree_mount_root 重复挂载
+    local_mount_root() {
+        return 0
+    }
+    ostree_mount_root
+}
