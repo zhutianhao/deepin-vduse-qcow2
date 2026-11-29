@@ -3,13 +3,18 @@
 [Unit]
 Description=Protect /var from unmount during shutdown and init exitrd
 DefaultDependencies=no
-After=basic.target local-fs.target var.mount
-Requires=basic.target local-fs.target var.mount
+After=basic.target local-fs.target
+Requires=basic.target local-fs.target
+# 由 systemd 自动解析 /var 对应的挂载单元并生成依赖，不写死 var.mount：
+# 磐石升级或 fstab 变化时单元名可能变，硬 Requires 会让服务直接起不来。
+RequiresMountsFor=/var
 [Service]
 Type=oneshot
 RemainAfterExit=true
 ExecStart=/bin/mount -o remount,x-initrd.mount /var
+# 脚本自身带 set -e 和显式报错；源文件缺失时 systemd 也会留下 ExecStop 失败记录
 ExecStop=/bin/bash /run/initramfs/exitrd_shutdown.sh
-TimeoutSec=300
+TimeoutStartSec=30
+TimeoutStopSec=60
 [Install]
 WantedBy=multi-user.target

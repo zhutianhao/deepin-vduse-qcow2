@@ -8,11 +8,30 @@ prereqs)
     ;;
 esac
 
+# 任何 copy_exec 失败都必须让 update-initramfs 整体失败，否则会静默生成
+# 一个缺组件的 initrd，直到下次重启才暴露。
+set -e
+
 . /usr/share/initramfs-tools/hook-functions
 
-# copy_exec会自动复制依赖，不需要手动复制所有依赖库
+# 显式检查源文件：copy_exec 对脚本只解析 shebang，不会解析脚本体内调用的命令。
+for f in \
+    /usr/bin/qemu-storage-daemon \
+    /usr/sbin/vdpa \
+    /usr/bin/bash \
+    /usr/bin/ntfs-3g \
+    /var/lib/deepin-vduse/mount.ntfs3g \
+    /var/lib/deepin-vduse/exitrd_shutdown.sh
+do
+    [ -r "$f" ] || { echo "E: qemu-vda hook 缺少源文件：$f" >&2; exit 1; }
+done
+
+# copy_exec 会自动复制 ELF 的动态库依赖，不需要手动逐个复制。
+# ntfs-3g 本体必须显式打进去：基础 initrd 虽自带，但 update-initramfs 从零
+# 构建时不会自动带上它，而 mount.ntfs3g 只是个调用它的 shell 脚本。
 copy_exec /usr/bin/qemu-storage-daemon /usr/bin/
 copy_exec /usr/sbin/vdpa /usr/sbin/
 copy_exec /usr/bin/bash /usr/bin/
+copy_exec /usr/bin/ntfs-3g /usr/bin/
 copy_exec /var/lib/deepin-vduse/mount.ntfs3g /usr/sbin/mount.ntfs3g
 copy_exec /var/lib/deepin-vduse/exitrd_shutdown.sh /usr/sbin/exitrd_shutdown.sh

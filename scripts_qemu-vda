@@ -1,17 +1,34 @@
 #!/bin/sh
 
-# 引入 OSTree 脚本
+# 真机 vduse 启动脚本，由 /init 在 boot=qemu-vda 时通过 ". /scripts/${BOOT}" 加载。
+# 注意：本文件是被 source 的，shebang 不生效，实际解释器是 /init 的 #!/bin/sh。
+# 因此这里只使用 dash / busybox ash 都能理解的 POSIX 语法；
+# 需要 bash 特性（exec -a）的地方显式调用 /usr/bin/bash。
+
+# 引入 OSTree 脚本：ostree_mount_root() 由它提供，local_mount_root() 由 /scripts/local
+# 提供。加载顺序由 /init 决定（local -> nfs -> ${BOOT}），必须先确认存在，
+# 否则 source 失败会直接打断整个 initrd，且没有任何可读的错误信息。
+if [ ! -r /scripts/ostree ]; then
+    echo "ERROR: /scripts/ostree not found, cannot assemble deepin root" >&2
+    panic "ostree initramfs script missing"
+fi
 . /scripts/ostree
 
-# 自定义挂载函数
+# 自定义挂载函数：覆盖 /scripts/local 与 /scripts/ostree 定义的 mountroot()
 mountroot() {
     local rootmnt="/root"
     local dataroot="/run/initramfs/dataroot"
-    local BLK_DEV="/dev/vda"
     local realroot=""
     local imgfile=""
+    local realdev=""
+    local fallback=""
+    local kver=""
+    local retries=10
 
-    # 解析内核参数
+    # 解析内核参数。set -f 关闭路径名展开：cmdline 里若出现 * ? [ 等字符，
+    # 未加引号的 $(...) 会被当成 glob 展开成当前目录下的文件名。
+    # 词分割与上游 /init 的做法一致（cmdline 本身就是空格分隔）。
+    set -f
     for arg in $(cat /proc/cmdline); do
         case "$arg" in
         realroot=*)
@@ -22,101 +39,135 @@ mountroot() {
             ;;
         esac
     done
+    set +f
 
-    # 设置默认值（如果内核参数未提供）
-    imgfile="${imgfile:-/deepin.qcow2}"   # 可通过内核参数 imgfile= 覆盖
-    # 注意：realroot 没有默认值，必须由内核参数提供，否则后续会失败
+    # 镜像路径：默认 /deepin.qcow2，允许 imgfile= 覆盖。
+    # 统一补前导斜杠，避免 imgfile=deepin.qcow2 被拼成 /rootdeepin.qcow2。
+    imgfile="${imgfile:-/deepin.qcow2}"
+    case "$imgfile" in
+        /*) ;;
+        *)  imgfile="/$imgfile" ;;
+    esac
 
-    # 1. 挂载存放镜像的 NTFS 分区（由 root= 参数指定）
-    # local_mount_root 会将 root= 指定的分区挂载到 /root
+    # realroot 必须由内核参数提供；提前解析成设备路径，后面等待/挂载都用它，
+    # 不再硬编码 /dev/vda（virtio 设备名可能因枚举顺序变化）。
+    [ -n "$realroot" ] || panic "realroot kernel parameter not set"
+    case "$realroot" in
+        UUID=*)      realdev="/dev/disk/by-uuid/${realroot#UUID=}" ;;
+        PARTUUID=*)  realdev="/dev/disk/by-partuuid/${realroot#PARTUUID=}" ;;
+        LABEL=*)     realdev="/dev/disk/by-label/${realroot#LABEL=}" ;;
+        PARTLABEL=*) realdev="/dev/disk/by-partlabel/${realroot#PARTLABEL=}" ;;
+        /dev/*)      realdev="$realroot" ;;
+        *)           panic "unsupported realroot= value: $realroot" ;;
+    esac
+
+    # 1. 挂载存放镜像的物理分区（root= 指定）到 /root
+    # local_mount_root 是 initramfs-tools 的标准函数；NTFS 由内核 ntfs3 或
+    # mount.ntfs3g helper 挂载，取决于 cmdline 里的 rootfstype=。
     local_mount_root
 
-    # 检查镜像文件是否存在
     if [ ! -f "${rootmnt}${imgfile}" ]; then
-        echo "ERROR: qcow2 image not found: ${rootmnt}${imgfile}"
+        echo "ERROR: qcow2 image not found: ${rootmnt}${imgfile}" >&2
         panic "Missing qcow2 image file"
     fi
 
-    # 2. 使用 qemu-nbd 连接镜像
-    echo "Connecting qcow2 image via vduse ..."
-    # 命名为 @qemu-nbd 防止systemd在switch_root或systemd-shutdown时杀掉进程，
-    exec -a @qemu-storage-daemon /usr/bin/qemu-storage-daemon --blockdev driver=file,node-name=file0,filename=${rootmnt}${imgfile},discard=unmap --blockdev driver=qcow2,node-name=qcow0,file=file0,discard=unmap --export type=vduse-blk,id=vduse0,node-name=qcow0,name=vduse-disk0,writable=on --pidfile /run/initramfs/qemu-storage-daemon.pid &
-    local retries=10
-    while [ $retries -gt 0 ] && [ ! -c "/dev/vduse/vduse-disk0" ]; do
-        sleep 1
-        retries=$((retries - 1))
-    done
-    if [ ! -c "/dev/vduse/vduse-disk0" ]; then
-        panic "vduse /dev/vduse/vduse-disk0 not ready"
+    # 2. 拉起用户态 vduse 后端，把 qcow2 导出成 virtio 块设备
+    #
+    # exec -a 只有 bash / busybox ash 支持，dash 不支持（/bin/sh -> dash 时报
+    # "exec: -a: not found"）。本脚本由 /init（#!/bin/sh）source，不能依赖
+    # initrd 里恰好是 busybox ash，所以显式用 hook 打进来的 /usr/bin/bash。
+    # argv[0] 以 @ 开头是 systemd 的约定：switch_root / shutdown 的 killall
+    # 会跳过这类进程，保证后端在真机启动后继续存活。
+    #
+    # 注意下面 bash -c 后面的 @qemu-storage-daemon 不是多余的一行：
+    # bash -c 'cmd' name arg1 arg2 ... 把 name 放进 $0、arg1.. 放进 $@，
+    # 而 "$@" 不含 $0。不给 name 的话第一个 --blockdev 会被当成 $0，
+    # 从参数里消失（实测 $# 从 8 变 7，后端收到残缺命令行）。
+    # 这里让 $0 兼作 exec -a 的 argv[0] 值（exec -a "$0"），占位与命名合一：
+    # 最终进程 argv[0] 仍是 @qemu-storage-daemon，占位值本身不会传给后端。
+    [ -x /usr/bin/bash ] || panic "/usr/bin/bash missing (needed for exec -a)"
+    mkdir -p /run/initramfs
+
+    # qemu-storage-daemon 要先打开 /dev/vduse/control 才能创建 export。
+    # conf/modules 里的 vduse 由 /init 的 load_modules 加载，这里只做兜底。
+    if [ ! -c /dev/vduse/control ]; then
+        modprobe vduse 2>/dev/null || true
+        udevadm settle
     fi
-
-    /usr/sbin/vdpa dev add name vduse-disk0 mgmtdev vduse
-
-    # 等待 NBD 设备就绪
-    udevadm settle
     retries=10
-    while [ $retries -gt 0 ] && [ ! -b "${BLK_DEV}" ]; do
+    while [ "$retries" -gt 0 ] && [ ! -c /dev/vduse/control ]; do
         sleep 1
         udevadm settle
         retries=$((retries - 1))
     done
-    if [ ! -b "${BLK_DEV}" ]; then
-        panic "virt device ${BLK_DEV} not ready"
-    fi
+    [ -c /dev/vduse/control ] || panic "vduse control device /dev/vduse/control not ready"
 
-    # 3. 将当前挂载点（NTFS 分区）移到 dataroot
-    mkdir -p ${dataroot}
-    mount --move ${rootmnt} ${dataroot}
-    if [ $? -ne 0 ]; then
-        panic "Failed to move mountpoint from /root to dataroot"
-    fi
+    echo "Connecting qcow2 image via vduse ..."
+    /usr/bin/bash -c 'exec -a "$0" /usr/bin/qemu-storage-daemon "$@"' \
+        @qemu-storage-daemon \
+        --blockdev "driver=file,node-name=file0,filename=${rootmnt}${imgfile},discard=unmap" \
+        --blockdev "driver=qcow2,node-name=qcow0,file=file0,discard=unmap" \
+        --export "type=vduse-blk,id=vduse0,node-name=qcow0,name=vduse-disk0,writable=on" \
+        --pidfile /run/initramfs/qemu-storage-daemon.pid &
 
-    # 4. 挂载 realroot 指定的分区到 /root
-    if [ -z "${realroot}" ]; then
-        panic "realroot kernel parameter not set"
-    fi
-    
-    # 解析 realroot（支持 UUID= 格式）
-    local realdev="${realroot}"
-    case "${realroot}" in
-        UUID=*)
-            local uuid="${realroot#UUID=}"
-            realdev="/dev/disk/by-uuid/${uuid}"
-            ;;
-        LABEL=*)
-            local label="${realroot#LABEL=}"
-            realdev="/dev/disk/by-label/${label}"
-            ;;
-        # 其他格式保持原样
-    esac
-    
-    # 等待设备出现
-    local retries=10
-    while [ $retries -gt 0 ] && [ ! -b "${realdev}" ]; do
-        echo "Waiting for device ${realdev}..."
+    retries=10
+    while [ "$retries" -gt 0 ] && [ ! -c /dev/vduse/vduse-disk0 ]; do
         sleep 1
         retries=$((retries - 1))
     done
-    
-    if [ ! -b "${realdev}" ]; then
-        panic "Device ${realdev} not found"
+    [ -c /dev/vduse/vduse-disk0 ] || panic "vduse export /dev/vduse/vduse-disk0 not ready"
+
+    if ! /usr/sbin/vdpa dev add name vduse-disk0 mgmtdev vduse; then
+        panic "vdpa dev add name vduse-disk0 failed"
     fi
-    
-    echo "Mounting real root device: ${realdev} on ${rootmnt} (ext4, ro)"
-    if ! mount -t ext4 -o ro "${realdev}" "${rootmnt}"; then
-        # 如果 ext4 失败，尝试自动检测（可能被误判）
-        echo "ext4 mount failed, attempting auto..."
-        if ! mount -t auto -o ro "${realdev}" "${rootmnt}"; then
-            panic "Failed to mount realroot: ${realdev}"
+
+    # 3. 等待 qcow2 内根分区出现，再把承载分区整体挪到 dataroot，腾出 /root
+    # udev 需要为分区创建 /dev/disk/by-uuid/ 等链接，先 settle。
+    udevadm settle
+    retries=10
+    while [ "$retries" -gt 0 ] && [ ! -b "$realdev" ]; do
+        udevadm settle
+        sleep 1
+        retries=$((retries - 1))
+    done
+    # udev 链接缺失时用 findfs 兜底（按 tag 扫描所有块设备）
+    if [ ! -b "$realdev" ] && command -v findfs >/dev/null 2>&1; then
+        fallback=$(findfs "$realroot" 2>/dev/null) || fallback=""
+        [ -z "$fallback" ] || realdev="$fallback"
+    fi
+    [ -b "$realdev" ] || panic "realroot device not found: $realroot (tried $realdev)"
+
+    mkdir -p "$dataroot"
+    if ! mount --move "$rootmnt" "$dataroot"; then
+        panic "Failed to move mountpoint from /root to dataroot"
+    fi
+
+    # 4. 挂载 qcow2 内的根分区到 /root
+    # -o ro 是 deepin 磐石（ostree）组装 overlay 的前提，不是笔误；
+    # 若换到非 ostree 系统，需要改成 rw 或交给上层处理。
+    echo "Mounting real root device: $realdev on $rootmnt (ro)"
+    if ! mount -t ext4 -o ro "$realdev" "$rootmnt"; then
+        echo "ext4 mount failed, attempting auto fstype ..."
+        if ! mount -t auto -o ro "$realdev" "$rootmnt"; then
+            panic "Failed to mount realroot: $realdev"
         fi
     fi
 
-    # 把/usr/sbin/exitrd_shutdown.sh放到/run/initramfs/下，在关机时卸载目录
-    cp /usr/sbin/exitrd_shutdown.sh /run/initramfs/
+    # 关机 exitrd 用的脚本与 initrd 路径，必须在 switch_root 前放进 /run/initramfs
+    if ! cp /usr/sbin/exitrd_shutdown.sh /run/initramfs/exitrd_shutdown.sh; then
+        panic "failed to install exitrd_shutdown.sh into /run/initramfs"
+    fi
+    chmod +x /run/initramfs/exitrd_shutdown.sh
+    # 固化本次启动对应的 initrd 路径，供关机时解包（不依赖关机瞬间的 uname -r）
+    if ! read -r kver < /proc/sys/kernel/osrelease || [ -z "$kver" ]; then
+        kver=$(uname -r)
+    fi
+    printf '%s\n' "/boot/initrd.img-$kver" > /run/initramfs/boot-initrd
 
     # 5. 调用 OSTree 的挂载函数完成 Overlay 组装
-    # 该函数假设根目录已挂在 /root，并会处理后续切换
-    # 覆盖 local_mount_root 为空函数，防止 ostree_mount_root 重复挂载
+    # ostree_mount_root() 第一行会调用 local_mount_root，而物理分区已经挂过，
+    # 所以覆盖成空函数避免二次挂载。注意：函数定义在 shell 里是全局的，
+    # 这个覆盖会一直保留到 /init 退出；目前 /init 只调用一次 mountroot，安全。
     local_mount_root() {
         return 0
     }

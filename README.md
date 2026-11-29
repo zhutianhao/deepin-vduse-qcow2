@@ -336,6 +336,18 @@ OFF=$(sudo filefrag -v "$HOST/swapfile" | awk '$1=="0:"{gsub(/\.\.$/,"",$4); pri
 echo "resume=UUID=$FSUUID resume_offset=$OFF"
 ```
 
+`OFF` 取的是 `filefrag -v` 第 0 行 `physical_offset` 的起点，即 **swapfile 第 0 块（swap header）所在的物理块号**——这是 `resume_offset` 唯一需要的值。
+
+**swapfile 不需要物理连续。** `resume_offset` 只用于定位 swap header：写镜像时内核经 `swap_extent` 把每个 swap slot 映射成块设备上的物理块号，并以 `sector_t` 数组固化在 swap map 里（见 `kernel/power/swap.c` 的 `struct swap_map_page`、`alloc_swapdev_block()`、`mark_swapfiles()`，其中 `swsusp_header->image` 指向第一个 map 页）；resume 时内核打开块设备、读 header，再按 map 里记录的物理位置直接读，全程不经过文件系统。内核源码树里的 `Documentation/power/swsusp-and-swap-files.rst` 也明确写着 `swap files need not be contiguous`。
+
+所以 `filefrag -v` 的 `expected:` 列出现数值（表示 extent 之间物理不连续、有碎片）是允许的，只影响休眠读写的 I/O 性能；`fallocate` 产生的 `unwritten` extent 同样没问题——内核直接按块号发 bio，不会更新 ext4 的 extent 元数据。真正要守的是**别让 swapfile 的物理块位置发生变化**：
+
+- 不要重建、移动 swapfile，也不要对它做 `e4defrag`、`resize2fs`、备份还原等会搬动已分配块的操作（ext4 正常不会自己搬动）；
+- image 必须完整放进这一个 swap 区，不能跨多个 swap 分区/文件；
+- 一旦物理位置变了，`OFF` 就失效，必须重算并只更新 `conf.d/resume`（见下文）。
+
+配置是否真的可用，用下一节「验证」里的 `test_resume` 实测即可。
+
 **fstab 要同时保证父挂载和 swap 的启用顺序**（`/media/...` 这种路径通常是桌面运行时挂载，不在 fstab 里就会找不到）：
 
 ```bash
@@ -344,32 +356,29 @@ echo "UUID=$FSUUID $HOST ext4 defaults,nofail 0 2" | sudo tee -a /etc/fstab
 echo "$HOST/swapfile none swap sw,x-systemd.requires-mounts-for=$HOST 0 0" | sudo tee -a /etc/fstab
 ```
 
-**resume 信息必须写两处，缺一不可**：
+**resume 信息只需写进 `conf.d/resume`**：
 
 ```bash
-# initramfs 用的配置
 printf 'RESUME=UUID=%s resume_offset=%s\n' "$FSUUID" "$OFF" \
   | sudo tee /etc/initramfs-tools/conf.d/resume
-
-# GRUB 内核参数
-sudo cp /etc/default/grub /etc/default/grub.bak
-sudo sed -i "s|GRUB_CMDLINE_LINUX_DEFAULT=\"\(.*\)\"|GRUB_CMDLINE_LINUX_DEFAULT=\"\1 resume=UUID=$FSUUID resume_offset=$OFF\"|" /etc/default/grub
-sudo sed -i 's/loglevel=0/loglevel=7 ignore_loglevel/' /etc/default/grub
-
 sudo update-initramfs -u -k all
-sudo update-grub
 ```
 
+不必再往 GRUB 的 `/etc/default/grub` 里加 `resume=`：qcow2 内执行
+`update-grub` 改不到真机实际使用的宿主 `40_custom` 启动项；`conf.d/resume`
+在构建 initrd 时并入 `/conf/conf.d/resume`，`/init` 据此让 `/bin/resume`
+写 `/sys/power/resume` 与 `resume_offset`，单这一处即可完成恢复。
+（需要看内核启动日志时，另在宿主 `40_custom` 里把 `loglevel=0` 改成
+`loglevel=7 ignore_loglevel` 即可，与 resume 无关。）
 
-
-注意：`resume` 阶段不读 fstab，它在 initramfs 里只读 `conf.d/resume` 和 cmdline；fstab 只负责正常启动后的 `swapon` 以及 logind 对 `CanHibernate` 的判断。
+注意：`resume` 阶段不读 fstab，它在 initramfs 里读的是构建时并入 `/conf/conf.d/resume` 的 `conf.d/resume`（内核 cmdline 也能给 `resume=`，但本方案不依赖它）；fstab 只负责正常启动后的 `swapon` 以及 logind 对 `CanHibernate` 的判断。
 
 ### 验证
 
 ```bash
 grep swapfile /etc/fstab
 cat /etc/initramfs-tools/conf.d/resume
-grep -o 'resume[^ ]*' /etc/default/grub
+cat /sys/power/resume /sys/power/resume_offset
 swapon --show
 
 echo test_resume | sudo tee /sys/power/disk
@@ -378,7 +387,7 @@ echo disk | sudo tee /sys/power/state
 
 `test_resume` 能瞬间回到桌面，就说明死锁已解除。之后正常 `systemctl hibernate` 即可。
 
-`OFF` 是创建 swapfile 后算出的物理偏移，只要不重建 swapfile 就不变；一旦重建必须重算并同时更新上面两个文件。
+`OFF` 取自 swapfile 的第 0 块，只要不重建或搬动 swapfile（见上面关于 `OFF` 的说明）它就不变；一旦物理位置变化，必须重算并只更新 `conf.d/resume`。
 
 ## 5. 日常维护建议
 
@@ -439,7 +448,7 @@ unmkinitramfs ~/initrd_delta/initrd.img-6.18.56-amd64-desktop-rolling.new /tmp/n
 
 ### A.4 搭 staging 目录
 
-建一个暂存目录，按下面的清单从 `main/` 拷贝，**保持相对路径不变**：
+建一个暂存目录，按下面的清单从 `main/` 拷贝，**保持相对路径不变**；唯一例外是 `conf/conf.d/resume`，它取自本仓库而不是 `.new`：
 
 ```bash
 V=6.18.56-amd64-desktop-rolling
@@ -465,13 +474,21 @@ cp -a --parents \
   usr/lib/modules/$V/kernel/drivers/virtio/virtio_vdpa.ko \
   usr/lib/modules/$V/modules.* \
   "$STAGE"
+
+# conf/conf.d/resume 不要从 .new 里拷：那份带本机 UUID 和 resume_offset，
+# 不能进分发包。用仓库里的 RESUME=none 默认配置，首次引导显式禁用休眠恢复
+# （/init 读到 RESUME=none 会设 noresume=y，不尝试恢复）。
+mkdir -p "$STAGE/conf/conf.d"
+install -m 644 ~/deepin_vduse_qcow2/conf.d_resume "$STAGE/conf/conf.d/resume"
+chmod 755 "$STAGE/conf/conf.d"    # 与基础 initrd 里的目录权限一致
 ```
 
-内容分三类：
+内容分四类：
 
 | 类别 | 条目 | 作用 |
 | ---- | ---- | ---- |
 | 启动脚本与工具 | `conf/modules`、`scripts/qemu-vda`、`usr/bin/qemu-storage-daemon`、`usr/sbin/vdpa`、`usr/sbin/mount.ntfs3g`、`usr/sbin/exitrd_shutdown.sh` | initrd 阶段拉起 vduse 后端、挂载分区、关机清理 |
+| resume 配置 | `conf/conf.d/resume`（取自仓库 `conf.d_resume`，`RESUME=none`） | 首次引导禁用休眠恢复，且不写入机器特定的 UUID / offset；系统装好后按第 4 节另行配置带 UUID 的 resume，`install.sh` 会保留它 |
 | 动态库 | `libmnl` / `libnuma` / `liburing` 的 `.so` 及符号链接 | `qemu-storage-daemon` 的依赖 |
 | 内核模块与索引 | 三个 `.ko` 加全部 13 个 `modules.*` | vduse 后端与 virtio 设备驱动，以及 modprobe 依赖表 |
 
@@ -517,7 +534,7 @@ cd ~/initrd_delta
 ### A.7 校验
 
 ```bash
-# 应输出 42：28 个文件/符号链接 + 14 个目录
+# 应输出 44：29 个文件/符号链接 + 15 个目录
 tail -c +5 initrd.img-$V-delta | lz4 -dc - | cpio -t | wc -l
 
 # 确认 vdpa 的目录条目和 .ko 都在
@@ -525,6 +542,9 @@ tail -c +5 initrd.img-$V-delta | lz4 -dc - | cpio -tv | grep 'drivers/vdpa'
 
 # 确认 conf/modules 是两行
 tail -c +5 initrd.img-$V-delta | lz4 -dc - | cpio -i --to-stdout conf/modules
+
+# 确认 resume 是 RESUME=none（不能带 UUID / resume_offset）
+tail -c +5 initrd.img-$V-delta | lz4 -dc - | cpio -i --to-stdout conf/conf.d/resume
 ```
 
 把做好的文件放到 `/deepin_img/`，GRUB 里作为第二个 `initrd` 引用即可。增量包与内核版本是绑定的：换内核要用新版本那份 `.new` 重新走一遍上面的流程。
