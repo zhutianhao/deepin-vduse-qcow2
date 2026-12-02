@@ -62,17 +62,18 @@ qemu-system-x86_64 -enable-kvm -m 8192 -smp 4 \
 | ------------------------------------------------ | ---------------------------------------- | ----------------------------------------------- |
 | `vmlinuz-6.18.56-amd64-desktop-rolling`          | qcow2 内 `LABEL="Boot"` 分区（用 qemu-nbd 取出） | 内核原样取出，无需改动                                     |
 | `initrd.img-6.18.56-amd64-desktop-rolling`       | qcow2 内 `LABEL="Boot"` 分区（用 qemu-nbd 取出） | **原始** initrd，即未加入启动脚本的那个                       |
-| `initrd.img-6.18.56-amd64-desktop-rolling-delta` | [本仓库直接下载](https://github.com/zhutianhao/deepin-vduse-qcow2/raw/refs/heads/master/initrd.img-6.18.56-amd64-desktop-rolling-delta) | 内含 vduse 后端、`qemu-storage-daemon`、ntfs-3g 等启动组件 |
+| `initrd.img-6.18.56-amd64-desktop-rolling-delta` | [Release v1.0 附件](https://github.com/zhutianhao/deepin-vduse-qcow2/releases/download/v1.0/initrd.img-6.18.56-amd64-desktop-rolling-delta) | 内含 vduse 后端、`qemu-storage-daemon`、ntfs-3g 等启动组件 |
 
 增量包以**第二个 initrd** 的形式追加在原始 initrd 后面，省去了在虚拟机里放脚本、跑 `update-initramfs` 的步骤；内核启动时会把两个 cpio 流依次解开，合并成同一套 initrd。它已经包含了 `kernel/drivers/vdpa/` 等目录条目和完整的模块索引文件，直接下载使用即可：
 
 ```bash
 cd /deepin_img
 sudo curl -fL -o initrd.img-6.18.56-amd64-desktop-rolling-delta \
-  https://github.com/zhutianhao/deepin-vduse-qcow2/raw/refs/heads/master/initrd.img-6.18.56-amd64-desktop-rolling-delta
+  https://github.com/zhutianhao/deepin-vduse-qcow2/releases/download/v1.0/initrd.img-6.18.56-amd64-desktop-rolling-delta
+echo "e843c7b4e53c2f2dd3ee92ca3a3fefc64477b146f30f7b4887b188bc38a85673  initrd.img-6.18.56-amd64-desktop-rolling-delta" | sha256sum -c -
 ```
 
-下载链接也放在仓库根目录，浏览器打开 [文件页面](https://github.com/zhutianhao/deepin-vduse-qcow2/blob/master/initrd.img-6.18.56-amd64-desktop-rolling-delta) 后点 "Raw" / "Download raw file" 同样可以拿到。注意增量包与内核版本绑定，换内核版本时不能用这个旧包。
+增量包同时挂在 [Release v1.0](https://github.com/zhutianhao/deepin-vduse-qcow2/releases/tag/v1.0) 里，浏览器打开该页在 "Assets" 下点文件名即可下载；若 Release 链接不通，可改用仓库根目录的 [raw 备用链接](https://github.com/zhutianhao/deepin-vduse-qcow2/raw/refs/heads/master/initrd.img-6.18.56-amd64-desktop-rolling-delta)。注意增量包与内核版本绑定，换内核版本时不能用这个旧包。
 
 GRUB 的 `search` 只能按**文件**、卷标或文件系统 UUID 定位分区，没有"按目录名查找"的选项。因此在 `/deepin_img/` 下放一个空文件作为定位标记，让 GRUB 不必写死 `(hd0,gptN)` 这样的设备名。这里特意用一个空文件，而不是直接拿 `/deepin_img/deepin.qcow2` 来识别分区——有些版本的 GRUB 对大文件的识别有 bug，用空标记文件最稳妥：
 
@@ -146,7 +147,7 @@ menuentry 'Deepin (qcow2 / vduse)' {
 }
 ```
 
-其中第二个 `initrd` 就是上一节下载的[增量包](https://github.com/zhutianhao/deepin-vduse-qcow2/raw/refs/heads/master/initrd.img-6.18.56-amd64-desktop-rolling-delta)，两个文件名和路径必须与 `/deepin_img/` 下实际放置的一致。
+其中第二个 `initrd` 就是上一节下载的[增量包](https://github.com/zhutianhao/deepin-vduse-qcow2/releases/download/v1.0/initrd.img-6.18.56-amd64-desktop-rolling-delta)，两个文件名和路径必须与 `/deepin_img/` 下实际放置的一致。
 
 然后重新生成 GRUB 配置：
 
