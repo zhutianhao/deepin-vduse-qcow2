@@ -4,7 +4,7 @@
 #   sudo bash install.sh
 #
 # 设计要点（deepin 磐石系统）：
-#   /usr /bin /lib 是只读挂载，修改层只有 /etc /opt /usr；
+#   /usr /bin /lib 是只读挂载，修改层只有 /etc /opt ；
 #   /var 是独立持久分区、不在修改层，所以把 hook 的源文件放在 /var/lib/deepin-vduse。
 
 set -e
@@ -58,9 +58,13 @@ while IFS= read -r line || [ -n "$line" ]; do
         || printf '%s\n' "$line" >> "$MODULES_FILE"
 done < "$SRC/modules"
 
-# 4. resume 配置：保留已有的带 UUID 的休眠配置，并校验它是否指向物理设备
+# 4. resume 配置
+#    仓库自带的 conf.d_resume 是 RESUME=none（禁用休眠恢复），文件不存在时才安装它；
+#    已有带 UUID 的配置一律保留，并校验它是否指向物理设备。
 #    swap 放在 qcow2 内（/dev/vd*）会在 S4 时因用户态后端被冻结而死锁。
+#    未配置、或配置仍指向 qcow2 内设备时，末尾会打印迁移 swap 的配置方法。
 RESUME_FILE=/etc/initramfs-tools/conf.d/resume
+RESUME_HINT=0
 if [ -f "$RESUME_FILE" ] && grep -q 'UUID=' "$RESUME_FILE"; then
     ruuid=$(sed -n 's/.*UUID=\([^[:space:]]*\).*/\1/p' "$RESUME_FILE" | head -n1)
     rdev=$(blkid -U "$ruuid" 2>/dev/null) || rdev=""
@@ -69,6 +73,7 @@ if [ -f "$RESUME_FILE" ] && grep -q 'UUID=' "$RESUME_FILE"; then
             /dev/vd*)
                 echo "警告：现有 resume 指向 qcow2 内设备 $rdev，swap 在 qcow2 里会导致 S4 死锁！" >&2
                 echo "       请改用物理分区上的 swapfile 后重跑（本次仍保留原配置）。" >&2
+                RESUME_HINT=1
                 ;;
         esac
         echo "保留现有 $RESUME_FILE（resume 设备 $rdev）"
@@ -77,7 +82,13 @@ if [ -f "$RESUME_FILE" ] && grep -q 'UUID=' "$RESUME_FILE"; then
         echo "保留现有 $RESUME_FILE"
     fi
 else
-    install -m 644 "$SRC/conf.d_resume" "$RESUME_FILE"
+    if [ ! -f "$RESUME_FILE" ]; then
+        install -m 644 "$SRC/conf.d_resume" "$RESUME_FILE"
+        echo "已安装默认 $RESUME_FILE（RESUME=none，禁用休眠恢复）"
+    else
+        echo "保留现有 $RESUME_FILE（未配置 resume 设备）"
+    fi
+    RESUME_HINT=1
 fi
 
 # 5. 关机保护服务
@@ -119,3 +130,42 @@ echo "  1) 把新生成的 /boot/initrd.img-$(uname -r) 复制到"
 echo "     /run/initramfs/dataroot/deepin_img/ 覆盖旧文件；"
 echo "  2) 回到原物理系统，编辑 /etc/grub.d/40_custom 删掉增量包那行 initrd，"
 echo "     再执行 sudo update-grub。"
+
+# 8. 休眠配置提示：仓库自带的 conf.d_resume 是 RESUME=none，只保证系统能正常启动，
+#    不代表休眠可用。未配置 resume（或仍指向 qcow2 内设备）时，把配置方法打印出来
+#    交给用户自行决定，脚本不擅自改动用户的 swap 布局。
+if [ "$RESUME_HINT" -eq 1 ]; then
+    cat <<'EOF'
+
+================ 休眠（S4）配置提示 ================
+当前 initrd 的 resume 未指向物理 swap（默认 RESUME=none）。
+原因：qcow2 的块 I/O 依赖用户态 vduse 后端，而 hibernate() 会冻结所有用户态
+进程；swap 若留在 qcow2 内，写镜像时会因后端被冻结而死锁。
+
+两个选择：
+  1) 需要休眠：把 swap 迁到物理 ext4 分区，按下面的方法配置 resume 并重建 initrd；
+  2) 不需要休眠：直接关闭休眠功能，避免误触发：
+       sudo systemctl mask hibernate.target hybrid-sleep.target
+
+参考配置（HOST / FSUUID 按自己机器替换；若承载 qcow2 的分区是 NTFS，
+请把 swapfile 建在另一块 ext4 分区上，并相应修改 HOST）：
+
+HOST=/run/initramfs/dataroot    # 本方案里物理分区的挂载点，可改成自己的 ext4 挂载点
+FSUUID=$(sudo blkid -o value -s UUID $(findmnt -no SOURCE -T "$HOST"))
+
+sudo fallocate -l 16G "$HOST/swapfile"
+sudo chmod 600 "$HOST/swapfile"
+sudo mkswap "$HOST/swapfile"
+sudo swapon "$HOST/swapfile"
+
+OFF=$(sudo filefrag -v "$HOST/swapfile" | awk '$1=="0:"{gsub(/\.\.$/,"",$4); print $4; exit}')
+echo "RESUME=UUID=$FSUUID resume_offset=$OFF"
+
+printf 'RESUME=UUID=%s resume_offset=%s\n' "$FSUUID" "$OFF" \
+  | sudo tee /etc/initramfs-tools/conf.d/resume
+sudo update-initramfs -u -k all
+
+另外记得把 swapfile 写进 /etc/fstab，保证每次开机自动 swapon。
+======================================================
+EOF
+fi

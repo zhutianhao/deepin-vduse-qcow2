@@ -21,14 +21,14 @@
 
 而且 qcow2 是稀疏文件：创建时指定一个较大的容量（比如 200G）只是上限，并不会立刻占满磁盘，只按实际写入的数据增长。整条存储链路支持 discard，系统里删除或不用的空间会自动回收，所以既不用为它预留同等大小的物理空间，也不会随着使用把磁盘一点点吃满。
 
-一个必须先记住的结论（后文详述）：**swap 绝对不能放在这个 qcow2 里面**，否则休眠必死。
+一个必须先记住的结论（原因见第 4 节）：**swap 绝对不能放在这个 qcow2 里面**，否则休眠必死。
 
 ## 1. 整体启动链路
 
 ```mermaid
 flowchart LR
     A[真机固件 / GRUB] --> B[initrd 启动]
-    B --> C[加载 nvme / ext4 / vduse-blk 模块]
+    B --> C[加载 nvme / ext4 / vduse + virtio_vdpa 模块]
     C --> D[挂载物理数据分区到 /root]
     D --> E[启动用户态 vduse 后端<br/>加载 qcow2]
     E --> F[内核出现 /dev/vda<br/>识别其中分区]
@@ -39,7 +39,7 @@ flowchart LR
 
 关键点在于：**"启动用户态 vduse 后端、把 qcow2 导出成 `/dev/vda`"这一步运行在用户态**，而不是内核态。这是整个方案最特殊的地方，也是后面休眠死锁的根源。
 
-当然，也可以把镜像转换成 raw 格式，用 `losetup` 挂载成 `/dev/loopN`，这样全程在内核态完成、不需要用户态程序，休眠死锁也就不存在了。但代价是失去 qcow2 的快照和 discard 等特性——稀疏性其实是宿主文件系统提供的，raw 文件初始时同样可以不占满全部空间，只是不支持 discard，删除数据后无法自动回收。这就是本方案在"保留 qcow2 能力"和"避免用户态依赖"之间做的取舍。
+当然，也可以把镜像转换成 raw 格式，用 `losetup` 挂载成 `/dev/loopN`，这样全程在内核态完成、不需要用户态程序，休眠死锁也就不存在了。但代价是失去 qcow2 的快照和真机、虚拟机随时切换等特性。
 
 ## 2. 用 QEMU 安装出可启动的 qcow2
 
@@ -161,7 +161,7 @@ sudo update-grub
 - `realroot=UUID=...`：qcow2 **内部** `LABEL="Roota"` 根分区的 UUID，用上面 nbd 挂载后的 `blkid -o value -s UUID -t LABEL=Roota` 获取（`-L Roota` 只返回设备名，不是 UUID；内核/initrd 则在 Boot 分区，不是这里）；
 - `imgfile=...`：镜像相对该物理分区根目录的路径；
 - 内核/initrd 的文件名与版本：换内核版本时三者必须配套，增量包也需对应版本重做；
-- 镜像放在 NTFS 分区且内核较老（< 25.3.0）时，追加 `rootfstype=ntfs3g` 走用户态 ntfs-3g。
+- 镜像放在 NTFS 分区且内核较老（< 6.18.56）时，追加 `rootfstype=ntfs3g` 走用户态 ntfs-3g。
 
 调试期保留 `loglevel=7 ignore_loglevel`，出问题时才能看到 initrd 和内核的日志。
 
@@ -189,8 +189,6 @@ sudo update-grub
    | `exitrd.service` | `/etc/systemd/system/exitrd.service` | 并自动 `systemctl enable` |
    | `mount.ntfs3g`、`exitrd_shutdown.sh` | `/var/lib/deepin-vduse/` | hook 的源文件，供 `copy_exec` 打进 initrd |
 
-   为什么这两个源文件放 `/var/lib/deepin-vduse/` 而不是 `/usr/sbin/`：磐石系统下 `/usr` 是只读挂载，而 `/var` 是独立持久分区、不在修改层，升级和快照回滚都不会清掉它们。hook 里写死这个目录，`install.sh` 负责把文件放进去，路径固定不依赖用户名。`cmdline` 和 ISO 文件不安装，仅作参考。
-
 2. `install.sh` 最后已自动执行 `update-initramfs -u`，无需再手动运行。
 
 3. 把新生成的 initrd 覆盖物理分区上的旧文件，替换掉原来那个从 qcow2 里取出的原始文件。目标目录是 `/run/initramfs/dataroot/deepin_img/`——启动脚本在 initrd 阶段会把承载 qcow2 的物理分区移到 `/run/initramfs/dataroot/`，所以物理分区上的 `/deepin_img/` 在这个系统里对应 `/run/initramfs/dataroot/deepin_img/`：
@@ -217,9 +215,9 @@ sudo update-grub
 
 ## 3. initrd 是关键：把 qcow2 变成真机的块设备
 
-首次引导用的增量包已经把 `~/deepin_vduse_qcow2` 里的启动脚本和 vduse 相关工具一起打进去了；按上一节收尾后，系统自己的 initrd 也会包含这些组件。这套 initrd 的执行顺序大致是：
+首次引导用的增量包已经把 `deepin_vduse_qcow2` 里的启动脚本和 vduse 相关工具一起打进去了；按上一节收尾后，系统自己的 initrd 也会包含这些组件。这套 initrd 的执行顺序大致是：
 
-1. 加载 `nvme`、`ext4`、`vduse-blk` 等模块；
+1. 加载 `nvme`、`ext4`、`vduse + virtio_vdpa` 等模块；
 2. 把承载 qcow2 的物理分区（本机为 `UUID=bd576f2c-e2ac-475f-a323-83a6b45f3e8e`，即内核参数 `root=` 指定的分区）挂到 `/root`——这是 initramfs-tools 挂载第一阶段根分区的标准位置；
 3. 启动用户态 vduse 后端，把 `/root/deepin_img/deepin.qcow2`（即 `/root` + `imgfile=` 路径）导出为 virtio 块设备；
 4. `udevadm settle`，等待 `/dev/vda` 及其分区出现；
@@ -233,7 +231,8 @@ sudo update-grub
 ```bash
 modprobe nvme
 modprobe ext4
-modprobe vduse-blk
+modprobe vduse
+modprobe virtio_vdpa
 
 # root= 指定的物理分区先挂到 /root（initramfs-tools 的标准位置）
 mkdir -p /root
@@ -253,12 +252,12 @@ mkdir -p /run/initramfs/dataroot
 mount --move /root /run/initramfs/dataroot
 
 # qcow2 内的根分区接手 /root，随后由 initramfs-tools 执行 switch_root
-mount -t ext4 UUID=<realroot=的UUID> /dev/vdaN /root
+mount -t ext4 -o ro "$realdev" /root
 ```
 
 ### 内核命令行参数
 
-实测使用的 cmdline 中，与这套方案直接相关的几个参数：
+实测使用中，与这套方案直接相关的几个参数：
 
 | 参数                                 | 作用                                |
 | ---------------------------------- | --------------------------------- |
@@ -266,16 +265,13 @@ mount -t ext4 UUID=<realroot=的UUID> /dev/vdaN /root
 | `imgfile=/deepin_img/deepin.qcow2` | qcow2 在物理文件系统上的位置                 |
 | `realroot=UUID=...`                | 最终要切过去的、qcow2 内部的 deepin 根分区 UUID |
 | `root=UUID=...`                    | initrd 第一阶段的根/引导分区                |
-| `video=efifb:nobgrt`               | 避免 efifb 读 EDID 失败导致早期黑屏          |
-
-调试期务必把 `loglevel=0` 改成 `loglevel=7 ignore_loglevel`，否则内核把 PM 日志全吞掉，出问题只能看到黑屏。
 
 ### 把镜像放在 NTFS 分区，与 Windows 共存
 
 qcow2 只是一个普通文件，所以它完全可以放在 NTFS 分区上，直接和 Windows 共存。initrd 里挂载承载镜像的分区时，有两条路：
 
 - **老版本内核**：内核态 NTFS 驱动不太好用于这个场景，因此 `~/deepin_vduse_qcow2` 中放了一个 `mount.ntfs3g` 脚本，用用户态的 `ntfs-3g` 来挂载。需要时在启动参数里加 `rootfstype=ntfs3g`，initrd 就会走这个脚本。
-- **新版本内核**：在最新版本（25.3.0）中，内核 NTFS 驱动已经可以正常使用，直接挂载即可，不需要再启用 `mount.ntfs3g` 脚本，启动参数里也不用加 `rootfstype=ntfs3g`。
+- **新版本内核**：最新的 deepin 25.3.0 （内核版本：6.18.56-amd64-desktop-rolling），内核 NTFS 驱动已经可以正常使用，直接挂载即可，不需要再启用 `mount.ntfs3g` 脚本，启动参数里也不用加 `rootfstype=ntfs3g`。
 
 也就是说，内核参数表里还可以按版本选择性地加一行：
 
@@ -285,109 +281,19 @@ qcow2 只是一个普通文件，所以它完全可以放在 NTFS 分区上，�
 
 这样整套方案对现有 Windows 系统几乎零侵入：不改动分区表，不单独划 Linux 分区，只是多了一个镜像文件。
 
-## 4. 一个必踩的坑：休眠（S4）一定死锁
+## 4. 休眠（S4）的限制
 
-### 现象
+**结论：swap 不能放在 qcow2 内，必须放在物理磁盘上，否则 S4 休眠必然卡死。**
 
-- S3 待机、唤醒完全正常；
-- S4 休眠黑屏卡死，只能长按电源键；
-- `/sys/power/disk` 改成 `shutdown` 没用，`test_resume` 也一样卡。
+原因是本方案的块 I/O 依赖用户态进程。内核执行休眠时会先 `freeze_processes()` 冻结所有用户态进程，再把内存镜像写到 swap；而 qcow2 的每一次读写都要由用户态的 vduse 后端（`qemu-storage-daemon`）处理。若 swap 位于 qcow2 内，就形成循环等待：
 
-### 原因
+- 内核要等写镜像的 I/O 完成才能继续；
+- 这些 I/O 要等 vduse 后端处理；
+- 后端已被冻结，永远无法响应。
 
-内核 `hibernate()` 的顺序是：
+S3 待机不受影响，因为它不往磁盘写几 GiB 的镜像，冻结期间不需要后端做任何 I/O。
 
-```
-freeze_processes()
-  → suspend_devices_and_enter()
-  → swsusp_write() 写约 6 GiB 镜像到 swap
-  → 断电
-```
-
-如果 swap 是 qcow2 里的 `/dev/vda3`，那么写镜像所需的块 I/O 必须由**用户态的 vduse 后端**来完成。但 `freeze_processes()` 刚刚把所有用户态进程冻住了——包括这个后端。
-
-于是形成循环等待：
-
-- 内核等 I/O 完成才能写完镜像；
-- I/O 等服务进程处理；
-- 服务进程已被冻结，永远处理不了。
-
-S3 不受影响，是因为它不往磁盘写几 GiB 的镜像，冻结期间不需要后端做任何 I/O。
-
-顺带排除两个常见怀疑：
-
-- 不是 LZO 压缩的问题。LZO 是默认算法，`image_size` 约 5.96 GiB、swap 10 GiB，空间充足。LZ4 只是解压更快，解决不了死锁。
-- 不是固件 S4 的问题。`platform` 和 `shutdown` 模式在写镜像这一步是完全相同的，两者都卡说明卡点更靠前。
-
-### 解法：swap 放到物理磁盘上，且 resume 参数写全
-
-在承载 qcow2 的**物理 ext4 分区**上建 16 GiB swapfile（本机挂载在 `/media/tianhao/bd576f2c-e2ac-475f-a323-83a6b45f3e8e`）：
-
-```bash
-HOST=/media/tianhao/bd576f2c-e2ac-475f-a323-83a6b45f3e8e
-FSUUID=bd576f2c-e2ac-475f-a323-83a6b45f3e8e
-
-sudo fallocate -l 16G "$HOST/swapfile"
-sudo chmod 600 "$HOST/swapfile"
-sudo mkswap "$HOST/swapfile"
-sudo swapon "$HOST/swapfile"
-
-OFF=$(sudo filefrag -v "$HOST/swapfile" | awk '$1=="0:"{gsub(/\.\.$/,"",$4); print $4; exit}')
-echo "resume=UUID=$FSUUID resume_offset=$OFF"
-```
-
-`OFF` 取的是 `filefrag -v` 第 0 行 `physical_offset` 的起点，即 **swapfile 第 0 块（swap header）所在的物理块号**——这是 `resume_offset` 唯一需要的值。
-
-**swapfile 不需要物理连续。** `resume_offset` 只用于定位 swap header：写镜像时内核经 `swap_extent` 把每个 swap slot 映射成块设备上的物理块号，并以 `sector_t` 数组固化在 swap map 里（见 `kernel/power/swap.c` 的 `struct swap_map_page`、`alloc_swapdev_block()`、`mark_swapfiles()`，其中 `swsusp_header->image` 指向第一个 map 页）；resume 时内核打开块设备、读 header，再按 map 里记录的物理位置直接读，全程不经过文件系统。内核源码树里的 `Documentation/power/swsusp-and-swap-files.rst` 也明确写着 `swap files need not be contiguous`。
-
-所以 `filefrag -v` 的 `expected:` 列出现数值（表示 extent 之间物理不连续、有碎片）是允许的，只影响休眠读写的 I/O 性能；`fallocate` 产生的 `unwritten` extent 同样没问题——内核直接按块号发 bio，不会更新 ext4 的 extent 元数据。真正要守的是**别让 swapfile 的物理块位置发生变化**：
-
-- 不要重建、移动 swapfile，也不要对它做 `e4defrag`、`resize2fs`、备份还原等会搬动已分配块的操作（ext4 正常不会自己搬动）；
-- image 必须完整放进这一个 swap 区，不能跨多个 swap 分区/文件；
-- 一旦物理位置变了，`OFF` 就失效，必须重算并只更新 `conf.d/resume`（见下文）。
-
-配置是否真的可用，用下一节「验证」里的 `test_resume` 实测即可。
-
-**fstab 要同时保证父挂载和 swap 的启用顺序**（`/media/...` 这种路径通常是桌面运行时挂载，不在 fstab 里就会找不到）：
-
-```bash
-sudo mkdir -p "$HOST"
-echo "UUID=$FSUUID $HOST ext4 defaults,nofail 0 2" | sudo tee -a /etc/fstab
-echo "$HOST/swapfile none swap sw,x-systemd.requires-mounts-for=$HOST 0 0" | sudo tee -a /etc/fstab
-```
-
-**resume 信息只需写进 `conf.d/resume`**：
-
-```bash
-printf 'RESUME=UUID=%s resume_offset=%s\n' "$FSUUID" "$OFF" \
-  | sudo tee /etc/initramfs-tools/conf.d/resume
-sudo update-initramfs -u -k all
-```
-
-不必再往 GRUB 的 `/etc/default/grub` 里加 `resume=`：qcow2 内执行
-`update-grub` 改不到真机实际使用的宿主 `40_custom` 启动项；`conf.d/resume`
-在构建 initrd 时并入 `/conf/conf.d/resume`，`/init` 据此让 `/bin/resume`
-写 `/sys/power/resume` 与 `resume_offset`，单这一处即可完成恢复。
-（需要看内核启动日志时，另在宿主 `40_custom` 里把 `loglevel=0` 改成
-`loglevel=7 ignore_loglevel` 即可，与 resume 无关。）
-
-注意：`resume` 阶段不读 fstab，它在 initramfs 里读的是构建时并入 `/conf/conf.d/resume` 的 `conf.d/resume`（内核 cmdline 也能给 `resume=`，但本方案不依赖它）；fstab 只负责正常启动后的 `swapon` 以及 logind 对 `CanHibernate` 的判断。
-
-### 验证
-
-```bash
-grep swapfile /etc/fstab
-cat /etc/initramfs-tools/conf.d/resume
-cat /sys/power/resume /sys/power/resume_offset
-swapon --show
-
-echo test_resume | sudo tee /sys/power/disk
-echo disk | sudo tee /sys/power/state
-```
-
-`test_resume` 能瞬间回到桌面，就说明死锁已解除。之后正常 `systemctl hibernate` 即可。
-
-`OFF` 取自 swapfile 的第 0 块，只要不重建或搬动 swapfile（见上面关于 `OFF` 的说明）它就不变；一旦物理位置变化，必须重算并只更新 `conf.d/resume`。
+所以把 swap 建在承载 qcow2 的物理分区上、resume 信息按常规写进 `/etc/initramfs-tools/conf.d/resume`，让休眠镜像的 I/O 完全绕开 vduse 后端即可。推广开来，这条约束是：**任何在用户态被冻结期间仍需要块 I/O 的东西，都不能依赖用户态后端**；swap 只是最典型的例子。
 
 ## 5. 日常维护建议
 
@@ -398,7 +304,7 @@ echo disk | sudo tee /sys/power/state
 
 ## 6. 小结
 
-这套方案的本质是：**用 QEMU 完成安装和镜像制作，用 initrd + vduse 把 qcow2 变成真机可启动的根文件系统**。它兼顾了真机硬件体验和虚拟机的可快照性，但引入了一个不那么直观的约束——任何在冻结用户态期间仍需要块 I/O 的东西，都不能依赖用户态后端。swap 只是这个约束最典型的受害者。把这个边界划清楚，剩下的就是常规的内核命令行和 resume 配置问题。
+这套方案的本质是：**用 QEMU 完成安装和镜像制作，用 initrd + vduse 把 qcow2 变成真机可启动的根文件系统**。它兼顾了真机硬件体验和虚拟机的可快照性，但引入了一个不那么直观的约束——任何在冻结用户态期间仍需要块 I/O 的东西，都不能依赖用户态后端。swap 只是这个约束最典型的受害者。把这个边界划清楚，剩下的都是常规的内核命令行配置。
 
 ---
 
@@ -488,7 +394,7 @@ chmod 755 "$STAGE/conf/conf.d"    # 与基础 initrd 里的目录权限一致
 | 类别 | 条目 | 作用 |
 | ---- | ---- | ---- |
 | 启动脚本与工具 | `conf/modules`、`scripts/qemu-vda`、`usr/bin/qemu-storage-daemon`、`usr/sbin/vdpa`、`usr/sbin/mount.ntfs3g`、`usr/sbin/exitrd_shutdown.sh` | initrd 阶段拉起 vduse 后端、挂载分区、关机清理 |
-| resume 配置 | `conf/conf.d/resume`（取自仓库 `conf.d_resume`，`RESUME=none`） | 首次引导禁用休眠恢复，且不写入机器特定的 UUID / offset；系统装好后按第 4 节另行配置带 UUID 的 resume，`install.sh` 会保留它 |
+| resume 配置 | `conf/conf.d/resume`（取自仓库 `conf.d_resume`，`RESUME=none`） | 首次引导禁用休眠恢复，且不写入机器特定的 UUID / offset；系统装好后如需启用休眠，`install.sh` 会打印 swapfile 与 resume 的配置方法，并保留已有的带 UUID 配置 |
 | 动态库 | `libmnl` / `libnuma` / `liburing` 的 `.so` 及符号链接 | `qemu-storage-daemon` 的依赖 |
 | 内核模块与索引 | 三个 `.ko` 加全部 13 个 `modules.*` | vduse 后端与 virtio 设备驱动，以及 modprobe 依赖表 |
 
